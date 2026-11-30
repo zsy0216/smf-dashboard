@@ -1554,7 +1554,7 @@
   function trendsAmounts(secid) {
     return cached("tr|" + secid, 300000, function () {
       var url = "https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=" + secid + "&ut=" + UT_KLINE
-        + "&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=2";
+        + "&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=5";
       return safe(fetchRetry(url, 2), null).then(function (j) {
         var out = {};
         if (!j || !j.data || !j.data.trends) return out;
@@ -1597,7 +1597,28 @@
           (src[prevDate] || []).forEach(function (m) { if (m.t <= lastTime) prevSameTime += m.amt; });
         });
       }
-      return { hist: hist, prevSameTime: prevSameTime };
+      var predFull = null;
+      if (prevSameTime && hist.length >= 2) {
+        var amtMap = {};
+        hist.forEach(function (x) { amtMap[x.date] = x.amount; });
+        var paces = [];
+        dates.slice(0, -1).slice(-4).forEach(function (d) {
+          var full = amtMap[d];
+          if (!full) return;
+          var st = 0, ok = true;
+          [shT, szT].forEach(function (src) {
+            var rows = src[d] || [];
+            if (!rows.length) { ok = false; return; }
+            rows.forEach(function (m) { if (m.t <= lastTime) st += m.amt; });
+          });
+          if (ok && st > 0) paces.push(st / full);
+        });
+        if (paces.length) {
+          var paceAvg = paces.reduce(function (a, b) { return a + b; }, 0) / paces.length;
+          if (paceAvg > 0.02 && paceAvg <= 1) predFull = hist[hist.length - 1].amount / paceAvg;
+        }
+      }
+      return { hist: hist, prevSameTime: prevSameTime, predFull: predFull };
     });
   }
   function fetchBoards() {
@@ -1942,9 +1963,8 @@
             if (turnover.prevSameTime) {
               tChg = (tV / turnover.prevSameTime - 1) * 100; tHint = "较昨日同时段累计";
               tDiff = (tV - turnover.prevSameTime) / YI;
-              /* 全天预测：按昨日同时段成交占昨日全天的比例推算今日全天 */
-              var pace = prevFull ? turnover.prevSameTime / prevFull : 0;
-              if (pace > 0.02 && pace <= 1) { tPred = tV / pace; tPredVs = (tPred / prevFull - 1) * 100; }
+              /* 全天预测：fetchTurnover 按近 4 日同时段占比均值推算（单日节奏易失真） */
+              if (turnover.predFull) { tPred = turnover.predFull; tPredVs = (tPred / prevFull - 1) * 100; }
             } else {
               tChg = (tV / prevFull - 1) * 100; tHint = "较前一交易日全天";
               tDiff = (tV - prevFull) / YI;

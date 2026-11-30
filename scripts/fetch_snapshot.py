@@ -141,10 +141,10 @@ def price_daily(secid, lmt=46):
 
 
 def trends_amounts(secid):
-    """分时成交额（近 2 个交易日）-> {date: [(HH:MM, amount_yuan), ...]}"""
+    """分时成交额（近 5 个交易日）-> {date: [(HH:MM, amount_yuan), ...]}"""
     url = ("https://push2his.eastmoney.com/api/qt/stock/trends2/get"
            f"?secid={secid}&ut={UT_KLINE}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13"
-           "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=2")
+           "&fields2=f51,f52,f53,f54,f55,f56,f57,f58&iscr=0&ndays=5")
     out = {}
     try:
         for row in get_json(url)["data"]["trends"]:
@@ -158,14 +158,16 @@ def trends_amounts(secid):
 def fetch_turnover():
     """两市成交额历史（沪 + 深综指），今日用实时行情覆盖/追加。
 
-    返回 (hist, prev_same_time)：prev_same_time 为上一交易日截至今日当前时刻的
-    累计成交额（盘中涨跌幅按同时段比较，避免拿盘中累计和昨日全天硬比）。
+    返回 (hist, prev_same_time, pred_full)：prev_same_time 为上一交易日截至今日
+    当前时刻的累计成交额（盘中涨跌幅按同时段比较，避免拿盘中累计和昨日全天硬比）；
+    pred_full 为按近 4 日同时段占比均值推算的今日全天成交额。
     """
     sh = price_daily("1.000001")
     sz = price_daily("0.399106")
     sz_map = {d: amt for d, _, amt in sz}
     hist = [(d, amt + sz_map.get(d, 0.0)) for d, _, amt in sh if d in sz_map]
     prev_same_time = None
+    pred_full = None
     try:
         j = get_json("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2"
                      "&fields=f6,f12&secids=1.000001,0.399106")
@@ -185,9 +187,30 @@ def fetch_turnover():
             prev_same_time = 0.0
             for src in (sh_t, sz_t):
                 prev_same_time += sum(a for t, a in src.get(dates[-2], []) if t <= last_time)
+            # 全天预测：近 4 个交易日「同时段累计 ÷ 当日全天」占比取均值，
+            # 再用今日累计反推全天（单日节奏易失真，如某日早盘异常清淡）
+            amt_map = dict(hist)
+            paces = []
+            for d in dates[:-1][-4:]:
+                full = amt_map.get(d)
+                if not full:
+                    continue
+                st, ok = 0.0, True
+                for src in (sh_t, sz_t):
+                    rows = src.get(d) or []
+                    if not rows:
+                        ok = False
+                        break
+                    st += sum(a for t, a in rows if t <= last_time)
+                if ok and st > 0:
+                    paces.append(st / full)
+            if paces:
+                pace_avg = sum(paces) / len(paces)
+                if 0.02 < pace_avg <= 1:
+                    pred_full = hist[-1][1] / pace_avg
     except Exception:
         pass
-    return hist, prev_same_time  # [(date, amount_yuan)], float|None
+    return hist, prev_same_time, pred_full  # [(date, amount_yuan)], float|None, float|None
 
 
 def fetch_boards():
@@ -600,7 +623,7 @@ def build_sina_fallback(prev):
 
 
 def build():
-    turnover_hist, prev_same_time = fetch_turnover()
+    turnover_hist, prev_same_time, pred_full = fetch_turnover()
     time.sleep(1)
     boards = fetch_boards()
     time.sleep(1)
@@ -686,10 +709,9 @@ def build():
                 t_chg = (t_v / prev_same_time - 1) * 100
                 t_hint = "较昨日同时段累计"
                 t_diff = (t_v - prev_same_time) / YI
-                # 全天预测：按昨日同时段成交占昨日全天的比例推算（与前端直连同口径）
-                pace = (prev_same_time / prev_full) if prev_full else 0
-                if 0.02 < pace <= 1:
-                    t_pred = t_v / pace
+                # 全天预测：fetch_turnover 按近 4 日同时段占比均值推算（与前端直连同口径）
+                if pred_full:
+                    t_pred = pred_full
                     t_pred_vs = (t_pred / prev_full - 1) * 100
             else:  # 收盘后/分时不可用：与昨日全天比较
                 t_chg = (t_v / amounts[-2] - 1) * 100
