@@ -404,6 +404,34 @@ def seg8_from_klines(rows):
     return out
 
 
+def turn_seg8_from_trends(rows):
+    """今日分钟成交额 [(HH:MM, amount_yuan)] → 8 个半小时段成交额（亿元，1 位小数）。
+
+    段界与 seg8_from_klines 一致（分钟时间戳 t <= 段末归入该段，午间休市自然断开）；
+    尚无成交的段为 None。与净额分段并排显示，专看放量。
+    """
+    if not rows:
+        return None
+    ends = ["10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00"]
+    sums = [0.0] * 8
+    seen = [False] * 8
+    for t, amt in rows:
+        for s, e in enumerate(ends):
+            if t <= e:
+                sums[s] += amt
+                seen[s] = True
+                break
+    if not any(seen):
+        return None
+    return [round(sums[i] / YI, 1) if seen[i] else None for i in range(8)]
+
+
+def fetch_etf_turn_seg(secid):
+    """单只 ETF 的今日分时段成交额；失败返回 None（前端优雅降级）。"""
+    today = time.strftime("%Y-%m-%d")
+    return turn_seg8_from_trends(trends_amounts(secid).get(today) or [])
+
+
 def fetch_etf_seg(secid):
     """单只 ETF 的今日分时段主力净流入；失败返回 None（前端优雅降级）。"""
     fields = ("fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56,"
@@ -663,6 +691,30 @@ def build():
             seg = fut.result()
             if seg is not None:
                 etf_seg[secid] = seg
+    etf_turn_seg = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(fetch_etf_turn_seg, s): s for s in ETF_WATCH}
+        for fut, secid in list(futs.items()):
+            seg = fut.result()
+            if seg is not None:
+                etf_turn_seg[secid] = seg
+    # 分段自检（2026-12-02 实测：全量并发时东财偶发返回错乱的分钟线，
+    # 159915 净额分段曾被写成与当日净额符号相反的一组数）：
+    # 净额分段和与行情主力净额、成交额分段和与行情成交额对不上 → 整段丢弃
+    for e in etfs:
+        secid = f"{e['f13']}.{e['f12']}"
+        net_yi = (e.get("f62") or 0) / YI
+        seg = etf_seg.get(secid)
+        if seg is not None:
+            ssum = sum(v for v in seg if v is not None)
+            if abs(ssum - net_yi) > max(1.5, abs(net_yi) * 0.25):
+                del etf_seg[secid]
+        turn_yi = (e.get("f6") or 0) / YI
+        tseg = etf_turn_seg.get(secid)
+        if tseg is not None and turn_yi:
+            tsum = sum(v for v in tseg if v is not None)
+            if abs(tsum - turn_yi) > max(2.0, turn_yi * 0.03):
+                del etf_turn_seg[secid]
     # 板块今日分段：口径与下方 sec_rows 的 big 完全一致，按 big 降序取前 5 拉分钟线
     def _today_big(b):
         ff = board_ff.get(b["f12"], [])
@@ -743,6 +795,8 @@ def build():
             }
             if pk == "today" and secid in etf_seg:
                 etf_row["seg8"] = etf_seg[secid]
+            if pk == "today" and secid in etf_turn_seg:
+                etf_row["turnSeg8"] = etf_turn_seg[secid]
             etf_rows.append(etf_row)
         etf_turn = sum((e.get("f6") or 0) for e in etfs) / YI
         etf_ratio = (etf_net_sum / etf_turn * 100) if etf_turn else 0.0
